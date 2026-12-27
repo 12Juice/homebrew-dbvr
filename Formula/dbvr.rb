@@ -9,7 +9,9 @@ class Dbvr < Formula
   depends_on :macos
 
   def install
-    prefix.install "dbvr.app"
+    # Homebrew descends into the single top-level directory (dbvr.app)
+    # of the tarball, so the working directory is the app bundle root.
+    (prefix/"dbvr.app").install "Contents"
     (bin/"dbvr").write <<~SH
       #!/bin/sh
       exec "#{opt_prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
