@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Query client for the persistent dbvr-daemon (127.0.0.1:8765)."""
+
+import argparse
+import json
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+DAEMON_URL = "http://127.0.0.1:8765"
+
+
+def fetch(path: str) -> dict:
+    with urllib.request.urlopen(f"{DAEMON_URL}{path}", timeout=10) as response:
+        return json.loads(response.read().decode("utf-8"))
+
+
+def query(datasource: str, sql: str, limit: int) -> dict:
+    params = urllib.parse.urlencode({"ds": datasource, "limit": limit})
+    request = urllib.request.Request(
+        f"{DAEMON_URL}/query?{params}",
+        data=sql.encode("utf-8"),
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=120) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        body = error.read().decode("utf-8", errors="replace")
+        try:
+            message = json.loads(body).get("error", body)
+        except json.JSONDecodeError:
+            message = body
+        raise SystemExit(f"error: {message}") from None
+
+
+def render_table(result: dict) -> str:
+    columns = result.get("columns", [])
+    rows = result.get("rows", [])
+    if not columns:
+        return f"OK ({result.get('updateCount', 0)} rows affected)"
+    widths = [len(str(column)) for column in columns]
+    cells = []
+    for row in rows:
+        text_row = ["NULL" if value is None else str(value) for value in row]
+        cells.append(text_row)
+        for index, value in enumerate(text_row):
+            widths[index] = max(widths[index], len(value))
+    lines = []
+    lines.append("|" + "|".join(str(column).ljust(widths[i]) for i, column in enumerate(columns)) + "|")
+    lines.append("|" + "|".join("-" * width for width in widths) + "|")
+    for text_row in cells:
+        lines.append("|" + "|".join(value.ljust(widths[i]) for i, value in enumerate(text_row)) + "|")
+    lines.append(f"Rows: {result.get('rowCount', 0)}, {result.get('durationMs', 0)}ms")
+    return "\n".join(lines)
+
+
+def render_csv(result: dict) -> str:
+    import csv
+    import io
+    buffer = io.StringIO()
+    writer = csv.writer(buffer)
+    writer.writerow(result.get("columns", []))
+    for row in result.get("rows", []):
+        writer.writerow(["" if value is None else value for value in row])
+    return buffer.getvalue().rstrip("\n")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(prog="dbvrq", description="Query the persistent dbvr-daemon")
+    parser.add_argument("-ds", "--datasource", help="Datasource name (omit to list)")
+    parser.add_argument("-f", "--format", choices=["table", "csv", "json"], default="table")
+    parser.add_argument("-l", "--limit", type=int, default=1000)
+    parser.add_argument("-in", "--input-file", help="Read SQL from file")
+    parser.add_argument("sql", nargs="?", help="SQL query")
+    args = parser.parse_args()
+
+    if not args.datasource:
+        try:
+            data = fetch("/datasources")
+        except urllib.error.URLError as error:
+            print(f"error: daemon not reachable ({error.reason})", file=sys.stderr)
+            return 1
+        for name in data.get("datasources", []):
+            print(name)
+        return 0
+
+    if args.input_file:
+        with open(args.input_file, encoding="utf-8") as handle:
+            sql = handle.read()
+    elif args.sql:
+        sql = args.sql
+    else:
+        sql = sys.stdin.read()
+    sql = sql.strip()
+    if not sql:
+        print("error: no SQL given", file=sys.stderr)
+        return 1
+
+    result = query(args.datasource, sql, args.limit)
+    if args.format == "json":
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    elif args.format == "csv":
+        print(render_csv(result))
+    else:
+        print(render_table(result))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
