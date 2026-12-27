@@ -12,6 +12,43 @@ class Dbvr < Formula
     # Homebrew descends into the single top-level directory (dbvr.app)
     # of the tarball, so the working directory is the app bundle root.
     (prefix/"dbvr.app").install "Contents"
+
+    # The Maven-built bundle ships the native launcher as Contents/MacOS/dbvr.
+    # The official dmg wraps it in a shell script (Contents/MacOS/dbvr) that
+    # invokes the native launcher as dbvr-launcher with -launcher, plus an
+    # Eclipse/dbvr-launcher.ini symlink. Without this wrapper, calling the
+    # native launcher directly can abort inside NSApplication (reuseWorkbench).
+    macos = prefix/"dbvr.app/Contents/MacOS"
+    eclipse = prefix/"dbvr.app/Contents/Eclipse"
+    (macos/"dbvr").mv(macos/"dbvr-launcher")
+    (macos/"dbvr").write <<~SH
+      #!/bin/sh
+
+      set -e
+
+      cd -P .
+      export DBVR_LAUNCH_CWD="$PWD"
+
+      launcher=$0
+      case "$launcher" in
+          /*) ;;
+          *) launcher="$PWD/$launcher" ;;
+      esac
+
+      while [ -L "$launcher" ]; do
+          target=$(/usr/bin/readlink "$launcher")
+          case "$target" in
+              /*) launcher=$target ;;
+              *) launcher="${launcher%/*}/$target" ;;
+          esac
+      done
+
+      launcher_dir=$(cd -P "${launcher%/*}" && pwd -P)
+      exec "$launcher_dir/dbvr-launcher" -launcher "$launcher_dir/dbvr" "$@"
+    SH
+    chmod 0755, macos/"dbvr"
+    ln_sf "dbvr.ini", eclipse/"dbvr-launcher.ini"
+
     (bin/"dbvr").write <<~SH
       #!/bin/sh
       exec "#{prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
