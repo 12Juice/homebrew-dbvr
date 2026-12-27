@@ -10,7 +10,11 @@ class Dbvr < Formula
 
   def install
     prefix.install "dbvr.app"
-    bin.install_symlink prefix/"dbvr.app/Contents/MacOS/dbvr" => "dbvr"
+    (bin/"dbvr").write <<~SH
+      #!/bin/sh
+      exec "#{opt_prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
+    SH
+    chmod 0755, bin/"dbvr"
   end
 
   test do
