@@ -4,7 +4,7 @@ class Dbvrq < Formula
   url "https://github.com/12Juice/homebrew-dbvr.git",
       using:  :git,
       branch: "main"
-  version "0.2.0"
+  version "0.2.1"
   license "MIT"
   head "https://github.com/12Juice/homebrew-dbvr.git", branch: "main"
 
