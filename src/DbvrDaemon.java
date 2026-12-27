@@ -51,6 +51,8 @@ public class DbvrDaemon {
             Collections.synchronizedMap(new LinkedHashMap<>());
     private final Map<String, ConnectionPool> pools =
             Collections.synchronizedMap(new LinkedHashMap<>());
+    private final List<ProjectConfig> projects = Collections.synchronizedList(new ArrayList<>());
+    private String defaultProjectId = "General";
     private int port = DEFAULT_PORT;
     private Path configPath;
 
@@ -91,13 +93,42 @@ public class DbvrDaemon {
                     str(m.get("driverClass")),
                     str(m.get("url")),
                     str(m.get("user")),
-                    str(m.get("password"))
+                    str(m.get("password")),
+                    str(m.get("project")) == null ? "General" : str(m.get("project"))
             );
             if (cfg.driverClass() == null || cfg.url() == null) {
                 throw new IOException("Connection '" + name + "' needs driverClass and url");
             }
             configs.put(name, cfg);
         }
+        Object projectsValue = root.get("projects");
+        if (projectsValue instanceof List<?> list) {
+            for (Object item : list) {
+                if (item instanceof Map<?, ?> m) {
+                    String id = str(m.get("id"));
+                    String name = str(m.get("name"));
+                    if (id != null && name != null) {
+                        projects.add(new ProjectConfig(id, name));
+                    }
+                }
+            }
+        }
+        if (projects.isEmpty()) {
+            projects.add(new ProjectConfig("General", "General"));
+        }
+        String defaultProject = str(root.get("defaultProject"));
+        if (defaultProject != null && findProject(defaultProject) != null) {
+            defaultProjectId = defaultProject;
+        }
+    }
+
+    private ProjectConfig findProject(String idOrName) {
+        for (ProjectConfig project : projects) {
+            if (project.id().equals(idOrName) || project.name().equals(idOrName)) {
+                return project;
+            }
+        }
+        return null;
     }
 
     private static String str(Object value) {
@@ -204,6 +235,7 @@ public class DbvrDaemon {
                         .append(",\"driver\":").append(quote(driverId(entry.getValue().driverClass())))
                         .append(",\"url\":").append(quote(entry.getValue().url()))
                         .append(",\"user\":").append(quote(entry.getValue().user()))
+                        .append(",\"project\":").append(quote(projectName(entry.getValue().project())))
                         .append('}');
             }
         }
@@ -232,6 +264,9 @@ public class DbvrDaemon {
     private void handleDatasource(HttpExchange exchange) throws IOException {
         String method = exchange.getRequestMethod();
         Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        if ("POST".equalsIgnoreCase(method)) {
+            params.putAll(parseQuery(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+        }
         if ("GET".equalsIgnoreCase(method)) {
             String name = params.get("name");
             if (name == null || name.isBlank()) {
@@ -252,6 +287,7 @@ public class DbvrDaemon {
                     + ",\"driverClass\":" + quote(cfg.driverClass())
                     + ",\"url\":" + quote(cfg.url())
                     + ",\"user\":" + quote(cfg.user())
+                    + ",\"project\":" + quote(projectName(cfg.project()))
                     + ",\"hasPassword\":" + (cfg.password() != null && !cfg.password().isEmpty())
                     + "}";
             respond(exchange, 200, body);
@@ -312,7 +348,15 @@ public class DbvrDaemon {
         } catch (ClassNotFoundException e) {
             throw new IllegalArgumentException("Driver class not found: " + driverClass);
         }
-        ConnectionConfig cfg = new ConnectionConfig(driverClass, url, params.get("user"), params.get("password"));
+        String project = params.get("project");
+        if (project == null || project.isBlank()) {
+            project = defaultProjectId;
+        }
+        if (findProject(project) == null) {
+            throw new IllegalArgumentException("Unknown project: " + project);
+        }
+        ConnectionConfig cfg = new ConnectionConfig(driverClass, url, params.get("user"), params.get("password"),
+                findProject(project).id());
         configs.put(name, cfg);
         pools.put(name, new ConnectionPool(name, cfg));
         saveConfig();
@@ -326,7 +370,14 @@ public class DbvrDaemon {
         String url = params.getOrDefault("url", old.url());
         String user = params.getOrDefault("user", old.user());
         String password = params.getOrDefault("password", old.password());
-        ConnectionConfig cfg = new ConnectionConfig(old.driverClass(), url, user, password);
+        String project = params.get("project");
+        if (project == null || project.isBlank()) {
+            project = old.project();
+        }
+        if (findProject(project) == null) {
+            throw new IllegalArgumentException("Unknown project: " + project);
+        }
+        ConnectionConfig cfg = new ConnectionConfig(old.driverClass(), url, user, password, findProject(project).id());
         configs.put(name, cfg);
         ConnectionPool oldPool = pools.put(name, new ConnectionPool(name, cfg));
         if (oldPool != null) {
@@ -365,9 +416,21 @@ public class DbvrDaemon {
                     .append(", \"url\": ").append(quote(cfg.url()))
                     .append(", \"user\": ").append(quote(cfg.user()))
                     .append(", \"password\": ").append(quote(cfg.password()))
+                    .append(", \"project\": ").append(quote(cfg.project()))
                     .append("}");
         }
-        sb.append("\n  }\n}\n");
+        sb.append("\n  },\n  \"defaultProject\": ").append(quote(defaultProjectId)).append(",\n  \"projects\": [");
+        synchronized (projects) {
+            for (int i = 0; i < projects.size(); i++) {
+                if (i > 0) {
+                    sb.append(", ");
+                }
+                ProjectConfig project = projects.get(i);
+                sb.append("{\"id\": ").append(quote(project.id()))
+                        .append(", \"name\": ").append(quote(project.name())).append("}");
+            }
+        }
+        sb.append("]\n}\n");
         Files.writeString(configPath, sb.toString(), StandardCharsets.UTF_8);
     }
 
@@ -380,7 +443,110 @@ public class DbvrDaemon {
     }
 
     private void handleProjects(HttpExchange exchange) throws IOException {
-        respond(exchange, 200, "{\"projects\":[{\"id\":\"General\",\"name\":\"General\",\"default\":true}]}");
+        String method = exchange.getRequestMethod();
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        if ("POST".equalsIgnoreCase(method)) {
+            params.putAll(parseQuery(new String(exchange.getRequestBody().readAllBytes(), StandardCharsets.UTF_8)));
+        }
+        if ("GET".equalsIgnoreCase(method)) {
+            StringBuilder sb = new StringBuilder("{\"projects\":[");
+            synchronized (projects) {
+                for (int i = 0; i < projects.size(); i++) {
+                    ProjectConfig project = projects.get(i);
+                    if (i > 0) {
+                        sb.append(',');
+                    }
+                    sb.append("{\"id\":").append(quote(project.id()))
+                            .append(",\"name\":").append(quote(project.name()))
+                            .append(",\"default\":").append(project.id().equals(defaultProjectId))
+                            .append('}');
+                }
+            }
+            sb.append("]}");
+            respond(exchange, 200, sb.toString());
+            return;
+        }
+        if ("POST".equalsIgnoreCase(method)) {
+            String action = params.getOrDefault("action", "list");
+            try {
+                synchronized (projects) {
+                    switch (action) {
+                        case "create" -> {
+                            String name = requireParam(params, "name");
+                            if (findProject(name) != null) {
+                                throw new IllegalArgumentException("Project already exists: " + name);
+                            }
+                            projects.add(new ProjectConfig(name, name));
+                        }
+                        case "delete" -> {
+                            String id = requireParam(params, "name");
+                            ProjectConfig project = findProject(id);
+                            if (project == null) {
+                                throw new IllegalArgumentException("Unknown project: " + id);
+                            }
+                            if ("General".equals(project.id())) {
+                                throw new IllegalArgumentException("Cannot delete the General project");
+                            }
+                            if (project.id().equals(defaultProjectId)) {
+                                defaultProjectId = "General";
+                            }
+                            synchronized (configs) {
+                                for (Map.Entry<String, ConnectionConfig> entry : configs.entrySet()) {
+                                    ConnectionConfig cfg = entry.getValue();
+                                    if (project.id().equals(cfg.project())) {
+                                        configs.put(entry.getKey(), new ConnectionConfig(
+                                                cfg.driverClass(), cfg.url(), cfg.user(), cfg.password(), "General"));
+                                    }
+                                }
+                            }
+                            projects.remove(project);
+                        }
+                        case "rename" -> {
+                            String id = requireParam(params, "name");
+                            String newName = requireParam(params, "newName");
+                            ProjectConfig project = findProject(id);
+                            if (project == null) {
+                                throw new IllegalArgumentException("Unknown project: " + id);
+                            }
+                            if (findProject(newName) != null) {
+                                throw new IllegalArgumentException("Project already exists: " + newName);
+                            }
+                            int index = projects.indexOf(project);
+                            projects.set(index, new ProjectConfig(project.id(), newName));
+                        }
+                        case "default" -> {
+                            String id = requireParam(params, "name");
+                            ProjectConfig project = findProject(id);
+                            if (project == null) {
+                                throw new IllegalArgumentException("Unknown project: " + id);
+                            }
+                            defaultProjectId = project.id();
+                        }
+                        default -> throw new IllegalArgumentException("Unknown action: " + action);
+                    }
+                }
+                saveConfig();
+            } catch (IllegalArgumentException e) {
+                respond(exchange, 400, errorJson(e.getMessage()));
+                return;
+            }
+            respond(exchange, 200, "{\"ok\":true}");
+            return;
+        }
+        respond(exchange, 405, errorJson("Use GET or POST"));
+    }
+
+    private String projectName(String projectId) {
+        ProjectConfig project = findProject(projectId);
+        return project == null ? projectId : project.name();
+    }
+
+    private static String requireParam(Map<String, String> params, String key) {
+        String value = params.get(key);
+        if (value == null || value.isBlank()) {
+            throw new IllegalArgumentException("Missing " + key + " parameter");
+        }
+        return value;
     }
 
     private void handleAuthModels(HttpExchange exchange) throws IOException {
@@ -980,7 +1146,10 @@ public class DbvrDaemon {
         return sb.toString();
     }
 
-    private record ConnectionConfig(String driverClass, String url, String user, String password) {
+    private record ConnectionConfig(String driverClass, String url, String user, String password, String project) {
+    }
+
+    private record ProjectConfig(String id, String name) {
     }
 
     /**

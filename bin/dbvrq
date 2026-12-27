@@ -188,8 +188,9 @@ def run_datasource(args) -> int:
     command = args.datasource_command
     if command == "list":
         data = fetch("/datasources")
-        rows = [[item["name"], item.get("driver", ""), item.get("url", "")] for item in data.get("datasources", [])]
-        print_table(["NAME", "DRIVER", "URL"], rows)
+        rows = [[item["name"], item.get("driver", ""), item.get("project", "General"), item.get("url", "")]
+                for item in data.get("datasources", [])]
+        print_table(["NAME", "DRIVER", "PROJECT", "URL"], rows)
         return 0
     if command == "view":
         data = fetch(f"/datasource?{urllib.parse.urlencode({'name': args.name})}")
@@ -197,7 +198,7 @@ def run_datasource(args) -> int:
         return 0
     if command == "create":
         fields = {"action": "create", "name": args.name, "driver": args.driver}
-        for key in ("url", "host", "port", "database", "user", "password"):
+        for key in ("url", "host", "port", "database", "user", "password", "project"):
             value = getattr(args, key)
             if value is not None:
                 fields[key] = value
@@ -206,7 +207,7 @@ def run_datasource(args) -> int:
         return 0
     if command == "update":
         fields = {"action": "update", "name": args.name}
-        for key in ("url", "user", "password"):
+        for key in ("url", "user", "password", "project"):
             value = getattr(args, key)
             if value is not None:
                 fields[key] = value
@@ -219,9 +220,8 @@ def run_datasource(args) -> int:
         return 0
     if command == "move":
         resolve_datasource_name(args.name)
-        if args.project != "General":
-            raise DaemonError(f"Unknown project: {args.project}")
-        print(f"Datasource '{args.name}' already in project General")
+        post_form("/datasource", {"action": "update", "name": args.name, "project": args.project})
+        print(f"Datasource '{args.name}' moved to project '{args.project}'")
         return 0
     raise DaemonError(f"Unknown datasource command: {command}")
 
@@ -243,14 +243,23 @@ def run_project(args) -> int:
         rows = [[p["id"], p["name"], "true" if p.get("default") else ""] for p in data.get("projects", [])]
         print_table(["ID", "NAME", "DEFAULT"], rows)
         return 0
-    if command == "default":
-        data = fetch("/projects")
-        ids = [p["id"] for p in data.get("projects", [])]
-        if args.name not in ids:
-            raise DaemonError(f"Unknown project: {args.name}")
-        print(f"Default project: {args.name}")
+    if command == "create":
+        post_form("/projects", {"action": "create", "name": args.name})
+        print(f"Project '{args.name}' created")
         return 0
-    raise DaemonError("Project management is not supported by dbvrq; only the General project exists")
+    if command == "delete":
+        post_form("/projects", {"action": "delete", "name": args.project_id})
+        print(f"Project '{args.project_id}' deleted")
+        return 0
+    if command == "rename":
+        post_form("/projects", {"action": "rename", "name": args.project_id, "newName": args.new_name})
+        print(f"Project '{args.project_id}' renamed to '{args.new_name}'")
+        return 0
+    if command == "default":
+        post_form("/projects", {"action": "default", "name": args.project_id})
+        print(f"Default project: {args.project_id}")
+        return 0
+    raise DaemonError(f"Unknown project command: {command}")
 
 
 def run_meta(args) -> int:
@@ -361,12 +370,14 @@ def build_parser() -> argparse.ArgumentParser:
     ds_create.add_argument("--database")
     ds_create.add_argument("-u", "--user")
     ds_create.add_argument("-p", "--password")
+    ds_create.add_argument("--project")
 
     ds_update = sub(datasource_sub, "update", help="Update datasource")
     ds_update.add_argument("--name", required=True)
     ds_update.add_argument("--url")
     ds_update.add_argument("-u", "--user")
     ds_update.add_argument("-p", "--password")
+    ds_update.add_argument("--project")
 
     sub(datasource_sub, "delete", help="Delete datasource").add_argument("name")
     sub(datasource_sub, "list", help="View datasources")
@@ -382,10 +393,12 @@ def build_parser() -> argparse.ArgumentParser:
     project = sub(subparsers, "project", help="Project management commands")
     project_sub = project.add_subparsers(dest="project_command")
     sub(project_sub, "list", help="List all projects")
-    sub(project_sub, "create", help="Create new project").add_argument("name")
-    sub(project_sub, "delete", help="Delete project").add_argument("name")
-    sub(project_sub, "rename", help="Rename project").add_argument("name")
-    sub(project_sub, "default", help="Set default project").add_argument("name")
+    sub(project_sub, "create", help="Create new project").add_argument("--name", required=True)
+    sub(project_sub, "delete", help="Delete project").add_argument("project_id", metavar="projectId")
+    project_rename = sub(project_sub, "rename", help="Rename project")
+    project_rename.add_argument("project_id", metavar="projectId")
+    project_rename.add_argument("new_name", metavar="newName")
+    sub(project_sub, "default", help="Set default project").add_argument("project_id", metavar="projectId")
 
     sql = sub(subparsers, "sql", help="Execute SQL script")
     add_connection_options(sql)
