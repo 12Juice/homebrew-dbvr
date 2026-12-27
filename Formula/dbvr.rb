@@ -49,6 +49,13 @@ class Dbvr < Formula
     chmod 0755, macos/"dbvr"
     ln_sf "dbvr.ini", eclipse/"dbvr-launcher.ini"
 
+    # dbvr is a CLI tool, but Eclipse's launcher registers a GUI app with
+    # NSApplication. LSUIElement keeps it out of the Dock (no bouncing icon
+    # on every invocation).
+    system "/usr/libexec/PlistBuddy",
+           "-c", "Add :LSUIElement bool true",
+           prefix/"dbvr.app/Contents/Info.plist"
+
     (bin/"dbvr").write <<~SH
       #!/bin/sh
       exec "#{prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
@@ -65,5 +72,6 @@ class Dbvr < Formula
     assert_path_exists prefix/"dbvr.app/Contents/Eclipse/dbvr-launcher.ini"
     assert_match "exec \"#{prefix}/dbvr.app/Contents/MacOS/dbvr\"", (bin/"dbvr").read
     assert_match "dbvr-launcher", (prefix/"dbvr.app/Contents/MacOS/dbvr").read
+    assert_match "LSUIElement", (prefix/"dbvr.app/Contents/Info.plist").read
   end
 end

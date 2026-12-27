@@ -8,7 +8,10 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.Driver;
 import java.sql.DriverManager;
+import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.ResultSetMetaData;
 import java.sql.SQLException;
@@ -16,6 +19,7 @@ import java.sql.Statement;
 import java.sql.Types;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -43,9 +47,12 @@ public class DbvrDaemon {
     private static final long MAX_CONNECTION_AGE_MS = Long.getLong("dbvr.maxAgeMs", 30 * 60 * 1000L);
     private static final long EVICT_INTERVAL_MS = Long.getLong("dbvr.evictIntervalMs", 30 * 1000L);
 
-    private final Map<String, ConnectionConfig> configs = new LinkedHashMap<>();
-    private final Map<String, ConnectionPool> pools = new LinkedHashMap<>();
+    private final Map<String, ConnectionConfig> configs =
+            Collections.synchronizedMap(new LinkedHashMap<>());
+    private final Map<String, ConnectionPool> pools =
+            Collections.synchronizedMap(new LinkedHashMap<>());
     private int port = DEFAULT_PORT;
+    private Path configPath;
 
     public static void main(String[] args) throws Exception {
         Path configPath = args.length > 0
@@ -57,6 +64,7 @@ public class DbvrDaemon {
     }
 
     private void loadConfig(Path path) throws IOException {
+        this.configPath = path;
         String raw = Files.readString(path, StandardCharsets.UTF_8);
         Object parsed = new MiniJson(raw).parse();
         if (!(parsed instanceof Map<?, ?> root)) {
@@ -115,7 +123,17 @@ public class DbvrDaemon {
         evictor.scheduleWithFixedDelay(this::evictIdleConnections, EVICT_INTERVAL_MS, EVICT_INTERVAL_MS, TimeUnit.MILLISECONDS);
         HttpServer server = HttpServer.create(new InetSocketAddress("127.0.0.1", port), 0);
         server.createContext("/health", this::handleHealth);
+        server.createContext("/version", this::handleVersion);
         server.createContext("/datasources", this::handleDatasources);
+        server.createContext("/datasource", this::handleDatasource);
+        server.createContext("/drivers", this::handleDrivers);
+        server.createContext("/projects", this::handleProjects);
+        server.createContext("/auth-models", this::handleAuthModels);
+        server.createContext("/network-handlers", this::handleNetworkHandlers);
+        server.createContext("/meta/databases", this::handleMetaDatabases);
+        server.createContext("/meta/schemas", this::handleMetaSchemas);
+        server.createContext("/meta/tables", this::handleMetaTables);
+        server.createContext("/meta/ddl", this::handleMetaDdl);
         server.createContext("/query", this::handleQuery);
         server.createContext("/stats", this::handleStats);
         server.setExecutor(Executors.newFixedThreadPool(MAX_HTTP_THREADS));
@@ -168,18 +186,450 @@ public class DbvrDaemon {
         respond(exchange, 200, "{\"status\":\"ok\",\"datasources\":" + configs.size() + "}");
     }
 
+    private void handleVersion(HttpExchange exchange) throws IOException {
+        respond(exchange, 200, "{\"version\":\"26.3.2\",\"daemon\":\"dbvrq\"}");
+    }
+
     private void handleDatasources(HttpExchange exchange) throws IOException {
         StringBuilder sb = new StringBuilder("{\"datasources\":[");
         boolean first = true;
-        for (String name : configs.keySet()) {
-            if (!first) {
-                sb.append(',');
+        synchronized (configs) {
+            for (Map.Entry<String, ConnectionConfig> entry : configs.entrySet()) {
+                if (!first) {
+                    sb.append(',');
+                }
+                first = false;
+                sb.append('{')
+                        .append("\"name\":").append(quote(entry.getKey()))
+                        .append(",\"driver\":").append(quote(driverId(entry.getValue().driverClass())))
+                        .append(",\"url\":").append(quote(entry.getValue().url()))
+                        .append(",\"user\":").append(quote(entry.getValue().user()))
+                        .append('}');
             }
-            first = false;
-            sb.append(quote(name));
         }
         sb.append("]}");
         respond(exchange, 200, sb.toString());
+    }
+
+    private static String driverId(String driverClass) {
+        if ("com.mysql.cj.jdbc.Driver".equals(driverClass)) {
+            return "mysql8";
+        }
+        if ("dm.jdbc.driver.DmDriver".equals(driverClass)) {
+            return "dameng";
+        }
+        return driverClass == null ? "" : driverClass;
+    }
+
+    private static String driverClassFor(String driver) {
+        return switch (driver == null ? "" : driver.toLowerCase()) {
+            case "mysql", "mysql8" -> "com.mysql.cj.jdbc.Driver";
+            case "dameng", "dm" -> "dm.jdbc.driver.DmDriver";
+            default -> null;
+        };
+    }
+
+    private void handleDatasource(HttpExchange exchange) throws IOException {
+        String method = exchange.getRequestMethod();
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        if ("GET".equalsIgnoreCase(method)) {
+            String name = params.get("name");
+            if (name == null || name.isBlank()) {
+                respond(exchange, 400, errorJson("Missing name parameter"));
+                return;
+            }
+            ConnectionConfig cfg;
+            synchronized (configs) {
+                cfg = configs.get(name);
+            }
+            if (cfg == null) {
+                respond(exchange, 404, errorJson("Unknown datasource: " + name));
+                return;
+            }
+            String body = "{"
+                    + "\"name\":" + quote(name)
+                    + ",\"driver\":" + quote(driverId(cfg.driverClass()))
+                    + ",\"driverClass\":" + quote(cfg.driverClass())
+                    + ",\"url\":" + quote(cfg.url())
+                    + ",\"user\":" + quote(cfg.user())
+                    + ",\"hasPassword\":" + (cfg.password() != null && !cfg.password().isEmpty())
+                    + "}";
+            respond(exchange, 200, body);
+            return;
+        }
+        if ("POST".equalsIgnoreCase(method)) {
+            String action = params.getOrDefault("action", "create");
+            String name = params.get("name");
+            if (name == null || name.isBlank()) {
+                respond(exchange, 400, errorJson("Missing name parameter"));
+                return;
+            }
+            synchronized (configs) {
+                try {
+                    switch (action) {
+                        case "create" -> createDatasource(name, params);
+                        case "update" -> updateDatasource(name, params);
+                        case "delete" -> deleteDatasource(name);
+                        default -> throw new IllegalArgumentException("Unknown action: " + action);
+                    }
+                } catch (IllegalArgumentException e) {
+                    respond(exchange, 400, errorJson(e.getMessage()));
+                    return;
+                }
+            }
+            respond(exchange, 200, "{\"ok\":true}");
+            return;
+        }
+        respond(exchange, 405, errorJson("Use GET or POST"));
+    }
+
+    private void createDatasource(String name, Map<String, String> params) throws IOException {
+        if (configs.containsKey(name)) {
+            throw new IllegalArgumentException("Datasource already exists: " + name);
+        }
+        String driverClass = driverClassFor(params.get("driver"));
+        if (driverClass == null) {
+            throw new IllegalArgumentException("Unsupported driver: " + params.get("driver"));
+        }
+        String url = params.get("url");
+        if (url == null || url.isBlank()) {
+            String host = params.get("host");
+            String port = params.get("port");
+            String database = params.get("database");
+            if (host == null || host.isBlank()) {
+                throw new IllegalArgumentException("Missing url or host parameter");
+            }
+            if ("com.mysql.cj.jdbc.Driver".equals(driverClass)) {
+                url = "jdbc:mysql://" + host + ":" + (port == null || port.isBlank() ? "3306" : port)
+                        + "/" + (database == null ? "" : database)
+                        + "?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=Asia/Shanghai";
+            } else {
+                url = "jdbc:dm://" + host + ":" + (port == null || port.isBlank() ? "5236" : port);
+            }
+        }
+        try {
+            Class.forName(driverClass);
+        } catch (ClassNotFoundException e) {
+            throw new IllegalArgumentException("Driver class not found: " + driverClass);
+        }
+        ConnectionConfig cfg = new ConnectionConfig(driverClass, url, params.get("user"), params.get("password"));
+        configs.put(name, cfg);
+        pools.put(name, new ConnectionPool(name, cfg));
+        saveConfig();
+    }
+
+    private void updateDatasource(String name, Map<String, String> params) throws IOException {
+        ConnectionConfig old = configs.get(name);
+        if (old == null) {
+            throw new IllegalArgumentException("Unknown datasource: " + name);
+        }
+        String url = params.getOrDefault("url", old.url());
+        String user = params.getOrDefault("user", old.user());
+        String password = params.getOrDefault("password", old.password());
+        ConnectionConfig cfg = new ConnectionConfig(old.driverClass(), url, user, password);
+        configs.put(name, cfg);
+        ConnectionPool oldPool = pools.put(name, new ConnectionPool(name, cfg));
+        if (oldPool != null) {
+            oldPool.closeAll();
+        }
+        saveConfig();
+    }
+
+    private void deleteDatasource(String name) throws IOException {
+        if (!configs.containsKey(name)) {
+            throw new IllegalArgumentException("Unknown datasource: " + name);
+        }
+        configs.remove(name);
+        ConnectionPool oldPool = pools.remove(name);
+        if (oldPool != null) {
+            oldPool.closeAll();
+        }
+        saveConfig();
+    }
+
+    private void saveConfig() throws IOException {
+        if (configPath == null) {
+            throw new IOException("Config path is not set");
+        }
+        StringBuilder sb = new StringBuilder();
+        sb.append("{\n  \"port\": ").append(port).append(",\n  \"connections\": {\n");
+        boolean first = true;
+        for (Map.Entry<String, ConnectionConfig> entry : configs.entrySet()) {
+            if (!first) {
+                sb.append(",\n");
+            }
+            first = false;
+            ConnectionConfig cfg = entry.getValue();
+            sb.append("    ").append(quote(entry.getKey())).append(": {")
+                    .append("\"driverClass\": ").append(quote(cfg.driverClass()))
+                    .append(", \"url\": ").append(quote(cfg.url()))
+                    .append(", \"user\": ").append(quote(cfg.user()))
+                    .append(", \"password\": ").append(quote(cfg.password()))
+                    .append("}");
+        }
+        sb.append("\n  }\n}\n");
+        Files.writeString(configPath, sb.toString(), StandardCharsets.UTF_8);
+    }
+
+    private void handleDrivers(HttpExchange exchange) throws IOException {
+        String body = "{\"drivers\":["
+                + "{\"id\":\"mysql8\",\"name\":\"MySQL 8+\",\"driverClass\":\"com.mysql.cj.jdbc.Driver\",\"urlTemplate\":\"jdbc:mysql://{host}:{port}/{database}\"}"
+                + ",{\"id\":\"dameng\",\"name\":\"Dameng\",\"driverClass\":\"dm.jdbc.driver.DmDriver\",\"urlTemplate\":\"jdbc:dm://{host}:{port}\"}"
+                + "]}";
+        respond(exchange, 200, body);
+    }
+
+    private void handleProjects(HttpExchange exchange) throws IOException {
+        respond(exchange, 200, "{\"projects\":[{\"id\":\"General\",\"name\":\"General\",\"default\":true}]}");
+    }
+
+    private void handleAuthModels(HttpExchange exchange) throws IOException {
+        respond(exchange, 200, "{\"authModels\":["
+                + "{\"id\":\"native\",\"name\":\"Database Native\",\"drivers\":[\"mysql8\",\"dameng\"]}"
+                + "]}");
+    }
+
+    private void handleNetworkHandlers(HttpExchange exchange) throws IOException {
+        respond(exchange, 200, "{\"networkHandlers\":[]}");
+    }
+
+    private void handleMetaDatabases(HttpExchange exchange) throws IOException {
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        try {
+            String ds = requireDatasource(params);
+            List<String> items = metaDatabases(ds);
+            respond(exchange, 200, stringListJson("databases", items));
+        } catch (SQLException e) {
+            respond(exchange, 400, errorJson(sqlMessage(e)));
+        } catch (IllegalArgumentException e) {
+            respond(exchange, 400, errorJson(e.getMessage()));
+        }
+    }
+
+    private void handleMetaSchemas(HttpExchange exchange) throws IOException {
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        String database = params.get("database");
+        try {
+            String ds = requireDatasource(params);
+            List<String> items = metaSchemas(ds, database);
+            respond(exchange, 200, stringListJson("schemas", items));
+        } catch (SQLException e) {
+            respond(exchange, 400, errorJson(sqlMessage(e)));
+        } catch (IllegalArgumentException e) {
+            respond(exchange, 400, errorJson(e.getMessage()));
+        }
+    }
+
+    private void handleMetaTables(HttpExchange exchange) throws IOException {
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        String database = params.get("database");
+        String schema = params.get("schema");
+        try {
+            String ds = requireDatasource(params);
+            List<String> items = metaTables(ds, database, schema);
+            respond(exchange, 200, stringListJson("tables", items));
+        } catch (SQLException e) {
+            respond(exchange, 400, errorJson(sqlMessage(e)));
+        } catch (IllegalArgumentException e) {
+            respond(exchange, 400, errorJson(e.getMessage()));
+        }
+    }
+
+    private void handleMetaDdl(HttpExchange exchange) throws IOException {
+        Map<String, String> params = parseQuery(exchange.getRequestURI().getRawQuery());
+        String type = params.getOrDefault("type", "table");
+        String database = params.get("database");
+        String schema = params.get("schema");
+        String table = params.get("table");
+        boolean full = Boolean.parseBoolean(params.get("full"));
+        try {
+            String ds = requireDatasource(params);
+            String ddl = metaDdl(ds, type, database, schema, table, full);
+            respond(exchange, 200, "{\"ddl\":" + quote(ddl) + "}");
+        } catch (SQLException e) {
+            respond(exchange, 400, errorJson(sqlMessage(e)));
+        } catch (IllegalArgumentException e) {
+            respond(exchange, 400, errorJson(e.getMessage()));
+        }
+    }
+
+    private String requireDatasource(Map<String, String> params) {
+        String ds = params.get("ds");
+        if (ds == null || ds.isBlank()) {
+            throw new IllegalArgumentException("Missing ds parameter");
+        }
+        if (!configs.containsKey(ds)) {
+            throw new IllegalArgumentException("Unknown datasource: " + ds);
+        }
+        return ds;
+    }
+
+    private static String sqlMessage(SQLException e) {
+        return e.getMessage() == null ? e.toString() : e.getMessage();
+    }
+
+    private static String stringListJson(String key, List<String> items) {
+        StringBuilder sb = new StringBuilder("{\"").append(key).append("\":[");
+        for (int i = 0; i < items.size(); i++) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append(quote(items.get(i)));
+        }
+        sb.append("]}");
+        return sb.toString();
+    }
+
+    private Connection borrowConnection(String ds) throws SQLException {
+        return pools.get(ds).borrow();
+    }
+
+    private void releaseConnection(String ds, Connection conn) {
+        ConnectionPool pool = pools.get(ds);
+        if (pool != null) {
+            pool.release(conn);
+        }
+    }
+
+    private List<String> metaDatabases(String ds) throws SQLException {
+        Connection conn = borrowConnection(ds);
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            List<String> names = new ArrayList<>();
+            try (ResultSet rs = md.getCatalogs()) {
+                while (rs.next()) {
+                    names.add(rs.getString("TABLE_CAT"));
+                }
+            }
+            Collections.sort(names);
+            return names;
+        } finally {
+            releaseConnection(ds, conn);
+        }
+    }
+
+    private List<String> metaSchemas(String ds, String database) throws SQLException {
+        Connection conn = borrowConnection(ds);
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            List<String> names = new ArrayList<>();
+            try (ResultSet rs = md.getSchemas(database, null)) {
+                while (rs.next()) {
+                    names.add(rs.getString("TABLE_SCHEM"));
+                }
+            }
+            Collections.sort(names);
+            return names;
+        } finally {
+            releaseConnection(ds, conn);
+        }
+    }
+    private List<String> metaTables(String ds, String database, String schema) throws SQLException {
+        Connection conn = borrowConnection(ds);
+        try {
+            DatabaseMetaData md = conn.getMetaData();
+            String driver = driverId(configs.get(ds).driverClass());
+            String catalog = database;
+            String schemaPattern = schema;
+            if ("mysql8".equals(driver)) {
+                if (catalog == null || catalog.isBlank()) {
+                    catalog = conn.getCatalog();
+                }
+                schemaPattern = null;
+            }
+            List<String> names = new ArrayList<>();
+            try (ResultSet rs = md.getTables(catalog, schemaPattern, "%", new String[]{"TABLE", "VIEW"})) {
+                while (rs.next()) {
+                    names.add(rs.getString("TABLE_NAME"));
+                }
+            }
+            Collections.sort(names, String.CASE_INSENSITIVE_ORDER);
+            return names;
+        } finally {
+            releaseConnection(ds, conn);
+        }
+    }
+
+    private String metaDdl(String ds, String type, String database, String schema, String table, boolean full)
+            throws SQLException {
+        Connection conn = borrowConnection(ds);
+        try {
+            String driver = driverId(configs.get(ds).driverClass());
+            if ("mysql8".equals(driver)) {
+                return mysqlDdl(conn, type, database, schema, table);
+            }
+            if ("dameng".equals(driver)) {
+                return damengDdl(conn, type, schema, table);
+            }
+            throw new IllegalArgumentException("DDL is not supported for datasource driver: " + driver);
+        } finally {
+            releaseConnection(ds, conn);
+        }
+    }
+
+    private String mysqlDdl(Connection conn, String type, String database, String schema, String table)
+            throws SQLException {
+        if ("table".equals(type)) {
+            if (table == null || table.isBlank()) {
+                throw new IllegalArgumentException("Missing table parameter");
+            }
+            String qualified = (database == null || database.isBlank() ? "" : quoteMysql(database) + ".")
+                    + quoteMysql(table);
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SHOW CREATE TABLE " + qualified)) {
+                rs.next();
+                return rs.getString(2);
+            }
+        }
+        if ("schema".equals(type) || "database".equals(type)) {
+            String name = database != null && !database.isBlank() ? database : schema;
+            if (name == null || name.isBlank()) {
+                throw new IllegalArgumentException("Database name not specified");
+            }
+            try (Statement st = conn.createStatement();
+                 ResultSet rs = st.executeQuery("SHOW CREATE DATABASE " + quoteMysql(name))) {
+                rs.next();
+                return rs.getString(2);
+            }
+        }
+        throw new IllegalArgumentException("Unsupported meta type: " + type);
+    }
+
+    private String damengDdl(Connection conn, String type, String schema, String table) throws SQLException {
+        if (!"table".equals(type)) {
+            throw new IllegalArgumentException("Schema '" + schema + "' does not support DDL");
+        }
+        if (table == null || table.isBlank()) {
+            throw new IllegalArgumentException("Missing table parameter");
+        }
+        String resolvedSchema = schema == null || schema.isBlank() ? conn.getSchema() : schema;
+        String resolvedTable = resolveDamengTableName(conn, resolvedSchema, table);
+        String sql = "SELECT DBMS_METADATA.GET_DDL('TABLE', ?, ?) AS ddl FROM DUAL";
+        try (PreparedStatement ps = conn.prepareStatement(sql)) {
+            ps.setString(1, resolvedTable);
+            ps.setString(2, resolvedSchema);
+            try (ResultSet rs = ps.executeQuery()) {
+                rs.next();
+                return rs.getString(1);
+            }
+        }
+    }
+
+    private String resolveDamengTableName(Connection conn, String schema, String table) throws SQLException {
+        DatabaseMetaData md = conn.getMetaData();
+        try (ResultSet rs = md.getTables(null, schema, "%", new String[]{"TABLE", "VIEW"})) {
+            while (rs.next()) {
+                String name = rs.getString("TABLE_NAME");
+                if (name.equalsIgnoreCase(table)) {
+                    return name;
+                }
+            }
+        }
+        return table;
+    }
+
+    private static String quoteMysql(String identifier) {
+        return "`" + identifier.replace("`", "``") + "`";
     }
 
     private void handleQuery(HttpExchange exchange) throws IOException {
