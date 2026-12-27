@@ -77,4 +77,5 @@ class Dbvrq < Formula
   test do
     system bin/"dbvrq", "--help"
     system bin/"dbvrq", "completion", "zsh"
-  endend
+  end
+end
