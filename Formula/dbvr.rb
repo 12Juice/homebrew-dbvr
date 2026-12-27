@@ -3,7 +3,7 @@ class Dbvr < Formula
   homepage "https://github.com/12Juice/homebrew-dbvr"
   url "https://github.com/12Juice/homebrew-dbvr/releases/download/v26.3.2/dbvr-26.3.2-macos-aarch64.tar.gz"
   version "26.3.2"
-  sha256 "7f407990d7c6ca33f02f706febabca3f1a2075f73e2d7f69e7dff7542af645fb"
+  sha256 "56738d1a93ba638e8cd12fab43e19cb2db75cbbd9177d963160fb08a5e5a7a1d"
   license "Apache-2.0"
 
   depends_on :macos
