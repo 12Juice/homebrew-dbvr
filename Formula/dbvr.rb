@@ -14,7 +14,7 @@ class Dbvr < Formula
     (prefix/"dbvr.app").install "Contents"
     (bin/"dbvr").write <<~SH
       #!/bin/sh
-      exec "#{opt_prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
+      exec "#{prefix}/dbvr.app/Contents/MacOS/dbvr" "$@"
     SH
     chmod 0755, bin/"dbvr"
   end
