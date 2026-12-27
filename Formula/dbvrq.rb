@@ -2,8 +2,9 @@ class Dbvrq < Formula
   desc "Persistent local JDBC daemon and query client for dbvr"
   homepage "https://github.com/12Juice/homebrew-dbvr"
   url "https://github.com/12Juice/homebrew-dbvr.git",
-      using:  :git,
-      branch: "main"
+      using:   :git,
+      branch:  "main"
+  version "0.1.0"
   license "MIT"
   head "https://github.com/12Juice/homebrew-dbvr.git", branch: "main"
 
