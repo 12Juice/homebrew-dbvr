@@ -20,7 +20,7 @@ class Dbvr < Formula
     # native launcher directly can abort inside NSApplication (reuseWorkbench).
     macos = prefix/"dbvr.app/Contents/MacOS"
     eclipse = prefix/"dbvr.app/Contents/Eclipse"
-    (macos/"dbvr").mv(macos/"dbvr-launcher")
+    mv macos/"dbvr", macos/"dbvr-launcher"
     (macos/"dbvr").write <<~SH
       #!/bin/sh
 
