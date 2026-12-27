@@ -24,7 +24,6 @@ class Dbvrq < Formula
   def install
     libexec.install "src/DbvrDaemon.java"
     libexec.install "bin/dbvrq"
-    libexec.install "share/connections.example.json"
 
     (libexec/"drivers").mkpath
     resource("mysql-connector-j").stage do
@@ -53,7 +52,7 @@ class Dbvrq < Formula
     SH
     chmod 0755, bin/"dbvrq"
 
-    (share/"dbvrq").install "share/connections.example.json"
+    (share/"dbvrq").install "conf/connections.example.json"
   end
 
   def caveats
