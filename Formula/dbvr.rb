@@ -1,9 +1,9 @@
 class Dbvr < Formula
   desc "Command-line interface for working with databases (DBeaver CLI CE)"
   homepage "https://github.com/12Juice/homebrew-dbvr"
-  url "https://github.com/12Juice/homebrew-dbvr/releases/download/v26.3.2/dbvr-26.3.2-macos-aarch64.tar.gz"
-  version "26.3.2"
-  sha256 "167b13adcec68203e8621ba9c6417a65049f87ca059a79934f6a2de4df2baa56"
+  url "https://github.com/12Juice/homebrew-dbvr/releases/download/v26.3.2.dbvr1/dbvr-26.3.2.dbvr1-macos-aarch64.tar.gz"
+  version "26.3.2.dbvr1"
+  sha256 "0f313dfa343ab0a0234ce7d2062bbb1a1873d461e46d73f03b7484274b58a921"
   license "Apache-2.0"
 
   depends_on :macos
@@ -13,40 +13,13 @@ class Dbvr < Formula
     # of the tarball, so the working directory is the app bundle root.
     (prefix/"dbvr.app").install "Contents"
 
-    # The Maven-built bundle ships the native launcher as Contents/MacOS/dbvr.
-    # The official dmg wraps it in a shell script (Contents/MacOS/dbvr) that
-    # invokes the native launcher as dbvr-launcher with -launcher, plus an
-    # Eclipse/dbvr-launcher.ini symlink. Without this wrapper, calling the
-    # native launcher directly can abort inside NSApplication (reuseWorkbench).
+    # The tarball ships the Go thin client as Contents/MacOS/dbvr and the
+    # Eclipse native launcher as Contents/MacOS/dbvr-launcher. The symlink
+    # lets the Eclipse launcher find dbvr.ini under its installed name.
     macos = prefix/"dbvr.app/Contents/MacOS"
     eclipse = prefix/"dbvr.app/Contents/Eclipse"
-    mv macos/"dbvr", macos/"dbvr-launcher"
-    (macos/"dbvr").write <<~SH
-      #!/bin/sh
-
-      set -e
-
-      cd -P .
-      export DBVR_LAUNCH_CWD="$PWD"
-
-      launcher=$0
-      case "$launcher" in
-          /*) ;;
-          *) launcher="$PWD/$launcher" ;;
-      esac
-
-      while [ -L "$launcher" ]; do
-          target=$(/usr/bin/readlink "$launcher")
-          case "$target" in
-              /*) launcher=$target ;;
-              *) launcher="${launcher%/*}/$target" ;;
-          esac
-      done
-
-      launcher_dir=$(cd -P "${launcher%/*}" && pwd -P)
-      exec "$launcher_dir/dbvr-launcher" -launcher "$launcher_dir/dbvr" "$@"
-    SH
     chmod 0755, macos/"dbvr"
+    chmod 0755, macos/"dbvr-launcher"
     ln_sf "dbvr.ini", eclipse/"dbvr-launcher.ini"
 
     # dbvr is a CLI tool, but Eclipse's launcher registers a GUI app with
@@ -70,8 +43,11 @@ class Dbvr < Formula
     assert_path_exists prefix/"dbvr.app/Contents/MacOS/dbvr-launcher"
     assert_path_exists prefix/"dbvr.app/Contents/MacOS/dbvr"
     assert_path_exists prefix/"dbvr.app/Contents/Eclipse/dbvr-launcher.ini"
+    assert_predicate prefix/"dbvr.app/Contents/MacOS/dbvr", :executable?
+    assert_predicate prefix/"dbvr.app/Contents/MacOS/dbvr-launcher", :executable?
+    assert_equal "\xCF\xFA\xED\xFE".b, (prefix/"dbvr.app/Contents/MacOS/dbvr").binread(4)
+    assert_equal "\xCF\xFA\xED\xFE".b, (prefix/"dbvr.app/Contents/MacOS/dbvr-launcher").binread(4)
     assert_match "exec \"#{prefix}/dbvr.app/Contents/MacOS/dbvr\"", (bin/"dbvr").read
-    assert_match "dbvr-launcher", (prefix/"dbvr.app/Contents/MacOS/dbvr").read
     assert_match "LSUIElement", (prefix/"dbvr.app/Contents/Info.plist").read
   end
 end
